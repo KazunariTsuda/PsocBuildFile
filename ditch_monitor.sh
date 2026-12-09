@@ -6,8 +6,9 @@
 #   sudo ./ditch_monitor.sh uninstall
 #
 # can0 が UP になるまで待ってから、同じディレクトリの ditch_monitor.py を動かす。
-# 停止すると、その回の CSV を gzip して次のパスへ PUT する。
-#   gaas-1.0/{environment}/tmp/{robot_id}/{filename}.gz
+# 電源断では停止処理が走らないため、次回起動で未送信の CSV を送る。
+# 停止できたときも、その回の CSV を送る。
+# 送信先は gaas-1.0/{environment}/tmp/{robot_id}/{filename}.gz
 #
 set -euo pipefail
 
@@ -154,6 +155,45 @@ csv_since() {
     printf '%s\n' "${newest}"
 }
 
+list_pending_csvs() {
+    local f
+    shopt -s nullglob
+    for f in "${LOG_DIR}"/*.csv; do
+        if [ -s "${f}" ] && [ ! -f "${f}.uploaded" ]; then
+            printf '%s\n' "${f}"
+        fi
+    done
+}
+
+mark_uploaded() {
+    : > "${1}.uploaded"
+}
+
+upload_csv() {
+    local csv=$1
+    if [ ! -s "${csv}" ]; then
+        return 0
+    fi
+    if ! resolve_environment || ! resolve_identity; then
+        error "CSV kept at ${csv}"
+        return 1
+    fi
+    if upload_file "${csv}"; then
+        mark_uploaded "${csv}"
+        return 0
+    fi
+    error "CSV kept at ${csv}"
+    return 1
+}
+
+upload_pending_csvs() {
+    local csv
+    while IFS= read -r csv; do
+        [ -n "${csv}" ] || continue
+        upload_csv "${csv}" || true
+    done < <(list_pending_csvs)
+}
+
 upload_stopped_csv() {
     local since=$1
     local csv
@@ -162,11 +202,7 @@ upload_stopped_csv() {
         log "No ditch csv to upload"
         return 0
     fi
-    if ! resolve_environment || ! resolve_identity; then
-        error "CSV kept at ${csv}"
-        return 0
-    fi
-    upload_file "${csv}" || error "CSV kept at ${csv}"
+    upload_csv "${csv}" || true
 }
 
 can_is_up() {
@@ -202,6 +238,7 @@ run_monitor() {
     mkdir -p "${LOG_DIR}"
     export PYTHONUNBUFFERED=1
     trap on_stop TERM INT
+    upload_pending_csvs || true
     if ! wait_for_can; then
         exit 0
     fi
